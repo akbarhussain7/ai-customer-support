@@ -2,9 +2,10 @@ import base64
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from app.ai.schemas import Decision
 from app.gmail import ESCALATED_LABEL, PROCESSED_LABEL, Gmail
 from app.guards import skip_reason
-from app.kafka.consumer import ACKNOWLEDGEMENT, process_email_event
+from app.kafka.consumer import process_email_event
 from app.services.gmail_poller import poll_gmail_once
 
 
@@ -78,8 +79,16 @@ class GmailPollerTests(unittest.IsolatedAsyncioTestCase):
             any("Published Gmail message to Kafka" in entry for entry in captured.output)
         )
 
+        gmail.get_thread.return_value = {"messages": [messages["msg-1"]]}
         gmail.send_reply.return_value = {"id": "sent-1"}
+        ai_decision = Decision(
+            action="reply",
+            section="paddle-boards",
+            reply="Inflate to 12 to 15 PSI.\nHarbor & Pine support",
+            reason="Answered from paddle-boards",
+        )
         with (
+            patch("app.kafka.consumer.decide", return_value=ai_decision) as decide_mock,
             patch("app.kafka.consumer.db.start_event", return_value={"id": 1, "attempts": 1}),
             patch("app.kafka.consumer.db.upsert_ticket", return_value=50) as upsert_mock,
             patch("app.kafka.consumer.db.save_message") as save_mock,
@@ -89,12 +98,13 @@ class GmailPollerTests(unittest.IsolatedAsyncioTestCase):
             outcome = process_email_event(first_event, gmail=gmail)
 
         self.assertEqual(outcome["status"], "processed")
-        self.assertEqual(outcome["action"], "acknowledged")
+        self.assertEqual(outcome["action"], "reply")
+        decide_mock.assert_called_once()
         upsert_mock.assert_called_once_with("thread-10", "c1@example.com", "First issue")
         save_mock.assert_any_call(50, "msg-1", "in", "c1@example.com", "Order missing")
-        gmail.send_reply.assert_called_once_with(messages["msg-1"], ACKNOWLEDGEMENT)
-        save_mock.assert_any_call(50, "sent-1", "out", "support@example.com", ACKNOWLEDGEMENT)
-        update_mock.assert_called_once_with(50, "answered")
+        gmail.send_reply.assert_called_once_with(messages["msg-1"], ai_decision.reply)
+        save_mock.assert_any_call(50, "sent-1", "out", "support@example.com", ai_decision.reply)
+        update_mock.assert_called_once_with(50, "answered", "paddle-boards")
         finish_mock.assert_called_once_with(
             1,
             "processed",
@@ -102,10 +112,72 @@ class GmailPollerTests(unittest.IsolatedAsyncioTestCase):
                 "ticket_id": 50,
                 "request_id": first_event["request_id"],
                 "channel": "gmail",
-                "action": "acknowledged",
                 "reply_message_id": "sent-1",
+                **ai_decision.model_dump(),
             },
         )
+
+    async def test_process_email_event_escalates_and_skips_already_escalated(self) -> None:
+        msg = _make_gmail_message(
+            "msg-e1", "thread-e1", "c2@example.com", "Damaged frame", "Frame is cracked"
+        )
+        gmail = MagicMock()
+        gmail.address = "support@example.com"
+        gmail.get_message.return_value = msg
+        gmail.get_thread.return_value = {"messages": [msg]}
+        gmail.is_escalated.return_value = False
+        gmail.send_reply.return_value = {"id": "sent-e1"}
+
+        escalation = Decision(
+            action="escalate",
+            section="shelving",
+            reply="We received your message and a colleague will reply within one business day.",
+            reason="Next step: full-replacement",
+            proposed_action="full-replacement",
+        )
+        event_payload = {
+            "request_id": "req-e1",
+            "email_id": "msg-e1",
+            "thread_id": "thread-e1",
+            "sender": "c2@example.com",
+            "subject": "Damaged frame",
+            "body": "Frame is cracked",
+            "channel": "gmail",
+        }
+
+        with (
+            patch("app.kafka.consumer.decide", return_value=escalation),
+            patch("app.kafka.consumer.db.start_event", return_value={"id": 2, "attempts": 1}),
+            patch("app.kafka.consumer.db.upsert_ticket", return_value=60),
+            patch("app.kafka.consumer.db.save_message") as save_mock,
+            patch("app.kafka.consumer.db.update_ticket") as update_mock,
+            patch("app.kafka.consumer.db.finish_event") as finish_mock,
+        ):
+            outcome = process_email_event(event_payload, gmail=gmail)
+
+        self.assertEqual(outcome["action"], "escalate")
+        gmail.send_reply.assert_called_once_with(msg, escalation.reply)
+        save_mock.assert_any_call(60, "sent-e1", "out", "support@example.com", escalation.reply)
+        gmail.add_label.assert_called_once_with("msg-e1", ESCALATED_LABEL)
+        update_mock.assert_called_once_with(60, "escalated", "shelving", "full-replacement")
+        finish_mock.assert_called_once()
+
+        # If a follow-up arrives on an already escalated thread, consumer skips it
+        gmail.reset_mock()
+        gmail.get_message.return_value = msg
+        gmail.get_thread.return_value = {"messages": [msg]}
+        gmail.is_escalated.return_value = True
+        with (
+            patch("app.kafka.consumer.decide") as decide_mock,
+            patch("app.kafka.consumer.db.start_event", return_value={"id": 3, "attempts": 1}),
+            patch("app.kafka.consumer.db.finish_event") as finish_mock,
+        ):
+            skipped = process_email_event(event_payload, gmail=gmail)
+
+        self.assertEqual(skipped, {"status": "skipped", "message_id": "msg-e1", "reason": "thread is escalated"})
+        decide_mock.assert_not_called()
+        gmail.send_reply.assert_not_called()
+        finish_mock.assert_called_once_with(3, "skipped", {"reason": "thread is escalated"})
 
     async def test_poll_gmail_once_does_not_label_if_kafka_publish_fails(self) -> None:
         gmail = MagicMock()
