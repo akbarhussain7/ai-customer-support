@@ -6,21 +6,24 @@ from typing import Any, Optional
 from aiokafka import AIOKafkaConsumer
 
 from app import db
+from app.ai.decide import decide
 from app.config import settings
-from app.gmail import Gmail, get_headers
+from app.gmail import (
+    ESCALATED_LABEL,
+    Gmail,
+    format_thread,
+    get_headers,
+    has_attachments,
+)
 from app.guards import skip_reason
 
 logger = logging.getLogger(__name__)
-
-ACKNOWLEDGEMENT = """Hi,
-Thanks for your email. We received your message and will get back to you soon.
-Akbar Hussain and Team"""
 
 
 def process_email_event(
     email: dict[str, Any], gmail: Optional[Gmail] = None
 ) -> dict[str, Any]:
-    """Claim an incoming event, store ticket/messages, and acknowledge Gmail messages."""
+    """Claim an incoming event, store ticket/messages, and run AI decide/reply for Gmail."""
     message_id = email.get("email_id") or email.get("request_id")
     if not isinstance(message_id, str) or not message_id.strip():
         raise ValueError("Incoming Kafka event must include a non-empty 'email_id' or 'request_id'")
@@ -44,6 +47,7 @@ def process_email_event(
     event_id = event["id"]
     try:
         gmail_message = None
+        thread = None
         if email.get("channel") == "gmail" and gmail is not None:
             gmail_message = gmail.get_message(message_id)
             reason = skip_reason(gmail_message, get_headers(gmail_message), gmail.address)
@@ -57,6 +61,17 @@ def process_email_event(
                 )
                 return {"status": "skipped", "message_id": message_id, "reason": reason}
 
+            thread = gmail.get_thread(gmail_message["threadId"])
+            if gmail.is_escalated(thread):
+                db.finish_event(event_id, "skipped", {"reason": "thread is escalated"})
+                logger.info(
+                    "Skipped escalated Gmail thread (event_id=%s, message_id=%s, thread_id=%s)",
+                    event_id,
+                    message_id,
+                    gmail_message["threadId"],
+                )
+                return {"status": "skipped", "message_id": message_id, "reason": "thread is escalated"}
+
         ticket_id = db.upsert_ticket(thread_id, sender, subject)
         db.save_message(ticket_id, message_id, "in", sender, body)
         result: dict[str, Any] = {
@@ -64,20 +79,42 @@ def process_email_event(
             "request_id": email.get("request_id"),
             "channel": email.get("channel"),
         }
+        action: Optional[str] = None
 
-        if gmail_message is not None and gmail is not None:
-            sent = gmail.send_reply(gmail_message, ACKNOWLEDGEMENT)
-            db.save_message(ticket_id, sent["id"], "out", gmail.address, ACKNOWLEDGEMENT)
-            db.update_ticket(ticket_id, "answered")
-            result["action"] = "acknowledged"
-            result["reply_message_id"] = sent["id"]
-            logger.info(
-                "Sent acknowledgement reply and updated DB (event_id=%s, ticket_id=%s, message_id=%s, reply_message_id=%s, status=answered)",
-                event_id,
-                ticket_id,
-                message_id,
-                sent["id"],
+        if gmail_message is not None and thread is not None and gmail is not None:
+            decision = decide(
+                format_thread(thread, gmail.address),
+                has_attachments(gmail_message),
             )
+            sent = gmail.send_reply(gmail_message, decision.reply)
+            db.save_message(ticket_id, sent["id"], "out", gmail.address, decision.reply)
+            if decision.action == "escalate":
+                gmail.add_label(message_id, ESCALATED_LABEL)
+                db.update_ticket(
+                    ticket_id, "escalated", decision.section, decision.proposed_action
+                )
+                logger.info(
+                    "Escalated Gmail thread via AI decision (event_id=%s, ticket_id=%s, message_id=%s, reply_message_id=%s, section=%s, reason=%r)",
+                    event_id,
+                    ticket_id,
+                    message_id,
+                    sent["id"],
+                    decision.section,
+                    decision.reason,
+                )
+            else:
+                db.update_ticket(ticket_id, "answered", decision.section)
+                logger.info(
+                    "Sent AI reply and updated DB (event_id=%s, ticket_id=%s, message_id=%s, reply_message_id=%s, section=%s)",
+                    event_id,
+                    ticket_id,
+                    message_id,
+                    sent["id"],
+                    decision.section,
+                )
+            action = decision.action
+            result["reply_message_id"] = sent["id"]
+            result.update(decision.model_dump())
         else:
             logger.info(
                 "Populated DB from Kafka event (event_id=%s, ticket_id=%s, message_id=%s, thread_id=%s, status=processed)",
@@ -93,7 +130,7 @@ def process_email_event(
             "event_id": event_id,
             "ticket_id": ticket_id,
             "message_id": message_id,
-            **({"action": result["action"]} if "action" in result else {}),
+            **({"action": action} if action is not None else {}),
         }
     except Exception as exc:
         logger.exception(
