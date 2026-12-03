@@ -1,6 +1,6 @@
 <div align="center">
 
-# Harbor & Pine — AI Customer Support Automation
+# AI Customer Support Automation
 
 **An event-driven customer support pipeline combining Gmail polling, FastAPI, Apache Kafka, PostgreSQL/Supabase, and Pydantic AI.**
 
