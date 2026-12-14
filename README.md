@@ -9,9 +9,10 @@
 [![Apache Kafka](https://img.shields.io/badge/Apache%20Kafka-aiokafka-231F20?logo=apachekafka&logoColor=white)](https://kafka.apache.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Supabase-3ECF8E?logo=supabase&logoColor=white)](https://supabase.com/)
 [![Pydantic AI](https://img.shields.io/badge/Pydantic%20AI-Claude%20Haiku%20%26%20Sonnet-E92063)](https://ai.pydantic.dev/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 [![uv](https://img.shields.io/badge/uv-package%20manager-DE5FE9)](https://docs.astral.sh/uv/)
 
-[Architecture](#-system-architecture) · [AI Decision Flow](#-ai-decision-pipeline) · [Database Schema](#-database-schema) · [Quick Start](#-quick-start) · [Interactive Reference](#-interactive-reference)
+[Architecture](#-system-architecture) · [AI Decision Flow](#-ai-decision-pipeline) · [Database Schema](#-database-schema) · [Quick Start](#-quick-start) · [Docker Deployment](#-docker-deployment) · [Interactive Reference](#-interactive-reference)
 
 </div>
 
@@ -184,6 +185,9 @@ ai-customer-support/
 │   └── services/
 │       └── gmail_poller.py          # Polls Gmail TEST label -> guards -> Kafka
 ├── knowledge_base/                  # 6 Harbor & Pine policy/product Markdown files
+├── evals/
+│   ├── golden_emails.py             # 18 labeled test emails (section + action)
+│   └── run_evals.py                 # pydantic-evals runner for decide()
 ├── scripts/
 │   ├── get_refresh_token.py         # One-time Google OAuth refresh token helper
 │   ├── gmail_check.py               # Manual Gmail label check & reply smoke script
@@ -199,7 +203,10 @@ ai-customer-support/
 │   └── try_pipeline.py              # Quick local script to test decide()
 ├── .vscode/
 │   └── launch.json                  # Run/Debug FastAPI, Pytest, and Current File configs
+├── .dockerignore
 ├── .env.example
+├── Dockerfile                       # Python 3.9 + uv production image
+├── docker-compose.yml               # Apache Kafka 4.4.0 + FastAPI app stack
 └── pyproject.toml
 ```
 
@@ -227,10 +234,42 @@ uv run uvicorn app.main:app --reload
 - **Health check**: `http://127.0.0.1:8000/health`
 - **Swagger UI**: `http://127.0.0.1:8000/docs`
 
-### 4. Run Automated Tests
+### 4. Run Automated Tests & Evals
 ```powershell
+# Unit & integration tests (mocked Gmail, Kafka, DB, and AI)
 uv run pytest -v
+
+# Live AI evaluation suite against the 18 golden emails
+uv run python -m evals.run_evals
 ```
+
+---
+
+## 🐳 Docker Deployment
+
+[`docker-compose.yml`](docker-compose.yml) packages **Apache Kafka (`apache/kafka:4.4.0`)** and the **FastAPI + Poller + Consumer** app ([`Dockerfile`](Dockerfile)) on a shared Docker network:
+
+- `kafka` runs in single-node KRaft mode with a `kafka_data` volume and broker healthcheck.
+- `app` waits for `kafka` to become healthy, overrides `KAFKA_BOOTSTRAP_SERVERS=kafka:9092`, loads secrets at runtime from `.env`, and binds `127.0.0.1:8000:8000` (accessible only over SSH tunnel, never exposed publicly).
+
+### Deploy to a Remote VM (e.g., GCP `support-vps`)
+1. **Copy project files & `.env` from PowerShell**:
+   ```powershell
+   ssh support-vps "mkdir -p ~/ai-customer-support"
+   scp Dockerfile docker-compose.yml .dockerignore pyproject.toml uv.lock .python-version .env support-vps:~/ai-customer-support/
+   scp -r app knowledge_base scripts support-vps:~/ai-customer-support/
+   ```
+2. **Build and start the stack on the VM**:
+   ```bash
+   cd ~/ai-customer-support
+   docker compose up -d --build
+   docker compose exec app python -m scripts.seed_knowledge_base
+   docker compose logs -f app
+   ```
+3. **Access `/health` or `/docs` securely via SSH tunnel**:
+   ```powershell
+   ssh -L 8000:localhost:8000 support-vps
+   ```
 
 ---
 
