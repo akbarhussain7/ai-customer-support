@@ -13,6 +13,8 @@ credentials.json
 .vscode
 docs
 evals
+jenkins
+Jenkinsfile
 playground
 supabase/.temp
 node_modules
